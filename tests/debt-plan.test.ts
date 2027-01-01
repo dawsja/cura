@@ -54,7 +54,7 @@ describe('save debt plan to budget', () => {
       { id: `duplicate-b-${userId}`, userId, name: ' pay down goals ', type: 'transfer' },
     ]);
 
-    expect(saveDebtPlanToBudget(userId, {
+    await expect(saveDebtPlanToBudget(userId, {
       yearMonth: '2026-03', method: 'avalanche', monthlyExtra: 25, oneTimeExtra: 0,
     })).rejects.toMatchObject({ status: 409 });
 
