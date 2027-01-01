@@ -24,7 +24,6 @@ import { invalidateSetupCache } from '@/lib/guard';
 import { badRequest, conflict, forbidden, safe, serverError, unauthorized } from '@/lib/errors';
 import { logger } from '@/lib/logger';
 import { getAuth } from '@/auth';
-import { assertSecureOidcConfiguration } from '@/lib/oidc-url';
 import { db } from '@/db/client';
 import { user } from '@/db/schema/auth';
 import { clientIp } from '@/lib/client-ip';
@@ -52,7 +51,7 @@ const BootstrapAdminSchema = z.object({
 const ConfigureOidcSchema = z.object({
   token: z.string().min(8).optional(),
   providerId: z.string().min(1).max(64),
-  discoveryUrl: z.string().url(),
+  discoveryUrl: z.string().trim().url(),
   clientId: z.string().min(1).max(256),
   clientSecret: z.string().min(1).max(1024),
   scopes: z.array(z.string()).optional(),
@@ -151,7 +150,6 @@ setupRoutes.post(
     if (!authorization) return unauthorized(c);
     if (authorization === 'token' && parsed.data.token) setSetupContinuationCookie(c, parsed.data.token);
     try {
-      assertSecureOidcConfiguration(c.req.raw);
       const { token: _token, ...provider } = parsed.data;
       const result = await configureOidc(provider, { requireIncompleteSetup: true });
       invalidateSetupCache();
@@ -165,24 +163,17 @@ setupRoutes.post(
       if (message === 'admin_required') {
         return forbidden(c, 'Create the first admin before configuring OIDC.');
       }
-      if (message.startsWith('discovery_doc_unreachable_')) {
+      if (message.startsWith('discovery_doc_unreachable_') || message === 'discovery_doc_timeout') {
         return badRequest(c, `OIDC discovery doc unreachable: ${message}`, 'discovery_unreachable');
       }
       if (message === 'discovery_doc_missing_endpoints') {
         return badRequest(c, 'Discovery doc missing authorization_endpoint or token_endpoint', 'invalid_discovery');
       }
-      if (message.startsWith('discovery_') || /^(authorization_endpoint|token_endpoint|userinfo_endpoint|jwks_uri)_/.test(message)) {
-        return badRequest(c, 'OIDC discovery and endpoint URLs must use HTTPS and resolve only to public addresses.', 'invalid_discovery');
-      }
-      if (message.endsWith('_https_required') || message.endsWith('_invalid_url')) {
-        return badRequest(c, 'OIDC discovery and callback/base URLs must use HTTPS. HTTP is allowed only for localhost during development.', 'https_required');
-      }
-      if (message === 'setup_already_completed') {
-        clearSetupContinuationCookie(c);
-        return forbidden(c, 'setup is already complete');
-      }
-      if (message === 'admin_required') {
-        return forbidden(c, 'Create the first admin before configuring OIDC.');
+      if (
+        message.startsWith('discovery_')
+        || /^(authorization_endpoint|token_endpoint|userinfo_endpoint|jwks_uri)_/.test(message)
+      ) {
+        return badRequest(c, 'OIDC discovery and endpoint URLs must be http:// or https:// addresses without credentials.', 'invalid_discovery');
       }
       logger.error({ err }, 'configure-oidc failed');
       return serverError(c);

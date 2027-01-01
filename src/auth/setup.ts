@@ -25,7 +25,7 @@ import { setupState } from '@/db/schema/setup_state';
 import { oidcProviders } from '@/db/schema/oidc_providers';
 import { user } from '@/db/schema/auth';
 import { logger } from '@/lib/logger';
-import { fetchSecureOidcDiscovery } from '@/lib/oidc-url';
+import { fetchOidcDiscovery } from '@/lib/oidc-url';
 import { sealSecret } from '@/lib/secret-box';
 import { getAuth, refreshAuth } from './instance';
 
@@ -218,7 +218,8 @@ export async function configureOidc(input: {
   clientSecret: string;
   scopes?: string[];
 }, options?: { requireIncompleteSetup?: boolean }): Promise<{ providerId: string; restartRequired: boolean }> {
-  await fetchSecureOidcDiscovery(input.discoveryUrl);
+  const discoveryUrl = input.discoveryUrl.trim();
+  await fetchOidcDiscovery(discoveryUrl);
   const sealedClientSecret = sealSecret(input.clientSecret);
 
   const id = `oidc-${randomBytes(8).toString('hex')}`;
@@ -235,7 +236,7 @@ export async function configureOidc(input: {
       .values({
         id,
         providerId: input.providerId,
-        discoveryUrl: input.discoveryUrl,
+        discoveryUrl,
         clientId: input.clientId,
         clientSecret: sealedClientSecret,
         scopes: input.scopes ?? ['openid', 'email', 'profile'],
@@ -244,7 +245,7 @@ export async function configureOidc(input: {
       .onConflictDoUpdate({
         target: oidcProviders.providerId,
         set: {
-          discoveryUrl: input.discoveryUrl,
+          discoveryUrl,
           clientId: input.clientId,
           clientSecret: sealedClientSecret,
           scopes: input.scopes ?? ['openid', 'email', 'profile'],

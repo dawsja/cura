@@ -232,8 +232,7 @@ export function Setup() {
             <h2 className="text-lg font-semibold text-foreground">2. Configure an OIDC provider</h2>
             <p className="text-sm text-muted-foreground">
               Point Cura Money at your identity provider. We recommend Pocket ID for
-              a self-hosted, passkey-first setup. Discovery and callback URLs must use
-              HTTPS, except localhost during development.
+              a self-hosted, passkey-first setup.
             </p>
             {editingOidc && (
               <p className="text-sm text-muted-foreground">

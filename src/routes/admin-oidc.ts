@@ -26,7 +26,7 @@ import { configureOidc } from '@/auth/setup';
 import { refreshAuth } from '@/auth/instance';
 import { logger } from '@/lib/logger';
 import { env, resolveOrigin } from '@/lib/env';
-import { assertSecureOidcConfiguration, fetchSecureOidcDiscovery } from '@/lib/oidc-url';
+import { fetchOidcDiscovery } from '@/lib/oidc-url';
 import { sealSecret } from '@/lib/secret-box';
 
 export const adminOidcRoutes = new Hono();
@@ -84,7 +84,7 @@ const AddProviderSchema = z.object({
   providerId: z.string().min(1).max(64).regex(/^[a-z0-9_-]+$/i, {
     message: 'providerId may contain only letters, digits, hyphens, and underscores',
   }),
-  discoveryUrl: z.string().url(),
+  discoveryUrl: z.string().trim().url(),
   clientId: z.string().min(1).max(256),
   clientSecret: z.string().min(1).max(1024),
   scopes: z.array(z.string().min(1)).optional(),
@@ -92,7 +92,7 @@ const AddProviderSchema = z.object({
 
 const EditProviderSchema = z.object({
   providerId: z.string().min(1).max(64).regex(/^[a-z0-9_-]+$/i).optional(),
-  discoveryUrl: z.string().url().optional(),
+  discoveryUrl: z.string().trim().url().optional(),
   clientId: z.string().min(1).max(256).optional(),
   clientSecret: z.string().min(1).max(1024).optional(),
   scopes: z.array(z.string().min(1)).optional(),
@@ -100,7 +100,7 @@ const EditProviderSchema = z.object({
 });
 
 const TestDiscoverySchema = z.object({
-  discoveryUrl: z.string().url(),
+  discoveryUrl: z.string().trim().url(),
   clientId: z.string().min(1).max(256),
   clientSecret: z.string().min(1).max(1024).optional(),
 });
@@ -133,7 +133,6 @@ adminOidcRoutes.post(
       .limit(1);
     if (duplicate) return conflict(c, 'A provider with this providerId already exists.', 'provider_exists');
     try {
-      assertSecureOidcConfiguration(c.req.raw);
       const result = await configureOidc({
         providerId: parsed.data.providerId,
         discoveryUrl: parsed.data.discoveryUrl,
@@ -161,7 +160,7 @@ adminOidcRoutes.post(
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : 'unknown';
-      if (message.startsWith('discovery_doc_unreachable_')) {
+      if (message.startsWith('discovery_doc_unreachable_') || message === 'discovery_doc_timeout') {
         return badRequest(c, `OIDC discovery doc unreachable: ${message}`, 'discovery_unreachable');
       }
       if (message === 'discovery_doc_missing_endpoints') {
@@ -169,11 +168,9 @@ adminOidcRoutes.post(
       }
       if (
         message.startsWith('discovery_')
-        || message.endsWith('_https_required')
-        || message.endsWith('_invalid_url')
         || /^(authorization_endpoint|token_endpoint|userinfo_endpoint|jwks_uri)_/.test(message)
       ) {
-        return badRequest(c, 'OIDC URLs must use HTTPS and resolve only to public addresses.', 'invalid_discovery');
+        return badRequest(c, 'OIDC discovery and endpoint URLs must be http:// or https:// addresses without credentials.', 'invalid_discovery');
       }
       logger.error({ err }, 'admin-oidc: add failed');
       return serverError(c);
@@ -195,11 +192,17 @@ adminOidcRoutes.patch(
     const shouldValidateDiscovery = parsed.data.isActive !== false || Object.keys(parsed.data).length > 1;
     if (shouldValidateDiscovery) {
       try {
-        assertSecureOidcConfiguration(c.req.raw);
-        await fetchSecureOidcDiscovery(parsed.data.discoveryUrl ?? existing.discoveryUrl);
+        await fetchOidcDiscovery(parsed.data.discoveryUrl ?? existing.discoveryUrl);
       } catch (err) {
         logger.warn({ err, providerId: existing.providerId }, 'admin-oidc: provider validation failed');
-        return badRequest(c, 'OIDC discovery and endpoint URLs must use HTTPS and resolve only to public addresses.', 'invalid_discovery');
+        const message = err instanceof Error ? err.message : 'unknown';
+        if (message.startsWith('discovery_doc_unreachable_') || message === 'discovery_doc_timeout') {
+          return badRequest(c, `OIDC discovery doc unreachable: ${message}`, 'discovery_unreachable');
+        }
+        if (message === 'discovery_doc_missing_endpoints') {
+          return badRequest(c, 'Discovery doc missing authorization_endpoint or token_endpoint', 'invalid_discovery');
+        }
+        return badRequest(c, 'OIDC discovery and endpoint URLs must be http:// or https:// addresses without credentials.', 'invalid_discovery');
       }
     }
     const patch: Partial<typeof oidcProviders.$inferInsert> = {};
@@ -322,8 +325,7 @@ adminOidcRoutes.post(
     const parsed = TestDiscoverySchema.safeParse(body);
     if (!parsed.success) return badRequest(c, parsed.error.issues[0]?.message ?? 'invalid input');
     try {
-      assertSecureOidcConfiguration(c.req.raw);
-      const doc = await fetchSecureOidcDiscovery(parsed.data.discoveryUrl);
+      const doc = await fetchOidcDiscovery(parsed.data.discoveryUrl);
       const authEp = typeof doc.authorization_endpoint === 'string' ? doc.authorization_endpoint : null;
       const tokenEp = typeof doc.token_endpoint === 'string' ? doc.token_endpoint : null;
       const userInfoEp = typeof doc.userinfo_endpoint === 'string' ? doc.userinfo_endpoint : null;
@@ -343,8 +345,33 @@ adminOidcRoutes.post(
         discovery: { authorizationEndpoint: authEp, tokenEndpoint: tokenEp, userinfoEndpoint: userInfoEp, jwksUri },
       });
     } catch (err) {
+      const message = err instanceof Error ? err.message : 'unknown';
+      if (message === 'discovery_doc_missing_endpoints') {
+        return c.json(
+          {
+            ok: false,
+            error: 'Discovery doc missing authorization_endpoint or token_endpoint',
+            code: 'invalid_discovery',
+          },
+          422,
+        );
+      }
+      if (
+        message.startsWith('discovery_url_')
+        || message.startsWith('discovery_doc_invalid_')
+        || /^(authorization_endpoint|token_endpoint|userinfo_endpoint|jwks_uri)_/.test(message)
+      ) {
+        return c.json(
+          {
+            ok: false,
+            error: 'OIDC discovery and endpoint URLs must be http:// or https:// addresses without credentials.',
+            code: 'invalid_discovery',
+          },
+          422,
+        );
+      }
       return c.json(
-        { ok: false, error: `Discovery doc unreachable: ${(err as Error).message}`, code: 'discovery_unreachable' },
+        { ok: false, error: `Discovery doc unreachable: ${message}`, code: 'discovery_unreachable' },
         422,
       );
     }
